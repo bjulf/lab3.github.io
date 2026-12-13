@@ -117,6 +117,7 @@ connection.execute("""
     <li><strong>Encryption:</strong> TLS on all connections: MQTT to IoT Hub, the receiver to PostgreSQL (<code>verify-full</code>) and HTTPS for setpoint commands. <a class="ref" href="#ref-tls">[6]</a></li>
     <li><strong>SQL injection:</strong> all queries use bound parameters, as shown in the insert above. <a class="ref" href="#ref-owasp">[5]</a></li>
     <li><strong>Least privilege:</strong> the receiver and Grafana use separate database roles, and Grafana's is read-only. The Pi has no database credentials at all.</li>
+    <li><strong>GDPR:</strong> the database only holds process measurements, with no personal data. Personal data in the system is limited to the Grafana user accounts and any IP addresses in the server logs.</li>
     <li><strong>Input validation:</strong> the receiver checks every message against the device identity from IoT Hub, and setpoints are checked before they are sent to the Pi:</li>
   </ul>
 <pre><code># airheater/control/setpoint.py
@@ -132,7 +133,9 @@ def validate_setpoint(payload):
 </section>
 <section id="conclusion">
   <h2>Conclusion</h2>
-  <p>The system controls the simulated heater locally on the Pi, stores the measurements in PostgreSQL and lets an operator change the setpoint from Grafana. With the measurement filter in the loop, K<sub>p</sub> = 0.52 and T<sub>i</sub> = 18 s give a well-damped response, where ZN tuning does not.</p>
+  <p>The system covers the whole chain from process to operator. The control application is written in Python and runs on a Raspberry Pi, where the PI controller keeps the temperature at the setpoint whether or not the network is up. Measurements are sent with MQTT over TLS to Azure IoT Hub, which gives the Pi its own device identity. A separate receiver on an Azure VM checks the messages and stores them in PostgreSQL, so the Pi never connects to the database directly. Grafana is the web interface for trends and setpoint changes, instead of a custom web application.</p>
+  <p>On the control side, the measurement filter decided the tuning. With the filter in the loop, ZN tuning is barely stable, while K<sub>p</sub> = 0.52 and T<sub>i</sub> = 18 s give a well-damped response.</p>
+  <p>On security, every connection is encrypted, all SQL uses bound parameters and each part of the system only has the database access it needs. The database holds no personal data. The largest remaining weakness is that the setpoint API has no authentication.</p>
   <p>Remaining work:</p>
   <ul><li>Authentication on the command API.</li><li>Testing against the physical heater, since the model parameters are nominal values.</li><li>Longer test runs, including network outages. Unsent messages are kept in RAM and are lost if the publisher crashes.</li></ul>
   <h3>Use of AI</h3>
