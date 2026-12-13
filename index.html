@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Air heater control and cloud monitoring</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="report.js" defer></script>
+</head>
+<body>
+<header class="topbar"><div class="wrap">
+  <a class="brand" href="index.html">Air heater control and monitoring</a>
+  <nav class="topnav" aria-label="Main navigation"><a href="#presentation">Video</a><a href="https://github.com/bjulf/air-heater2">Source code</a></nav>
+</div></header>
+<div class="report-header"><div class="wrap">
+  <h1>Temperature control and cloud monitoring of an air heater</h1>
+  <p class="byline">Bjørn Erik Ulveraker · <time datetime="2026-12-06">6 December 2026</time></p>
+  <p class="abstract">A Raspberry Pi runs a PI controller for an air heater and sends measurements through Azure IoT Hub to a PostgreSQL database. An operator follows the process in Grafana and can change the setpoint from the dashboard. The heater itself is simulated on the Pi.</p>
+</div></div>
+<div class="wrap layout">
+<aside class="toc" aria-label="On this page"><p>Contents</p><nav class="toc-links">
+  <a href="#system">System</a><a href="#control">Controller</a><a href="#database">Database</a><a href="#results">Results</a><a href="#presentation">Video</a><a href="#security">Security</a><a href="#conclusion">Conclusion</a><a href="#references">References</a>
+</nav></aside>
+<main id="main">
+<section id="system">
+  <h2>System</h2>
+  <p>The controller has to keep working if the network or the cloud goes down, so the control loop runs entirely on the Pi. Everything in Azure is for monitoring and setpoint changes only.</p>
+  <figure><div class="diagram architecture">
+    <div class="detail-flow">
+      <div class="detail-node"><strong>Raspberry Pi</strong><small>Heater model + PI<br>MQTT over TLS</small></div>
+      <div class="detail-node"><strong>Azure IoT Hub</strong><small>Device identity<br>Event stream</small></div>
+      <div class="detail-node"><strong>Receiver (VM)</strong><small>Validates and stores messages</small></div>
+      <div class="detail-node"><strong>PostgreSQL</strong><small>Measurements</small></div>
+      <div class="detail-node"><strong>Grafana</strong><small>Trends and setpoint form</small></div>
+    </div><div class="command-path"><b>Setpoint path:</b> Grafana form → command API on the VM (HTTPS) → IoT Hub direct method → control thread on the Pi → <code>applied</code></div>
+  </div><figcaption>Telemetry flows left to right. Setpoint changes go back through a separate path.</figcaption></figure>
+  <p>The controller runs at 10 Hz, while telemetry is sent every 15 seconds (5,760 messages per day). The command API only accepts setpoints between 25 and 36 °C, and the Pi only answers <code>applied</code> after the control thread has actually started using the new value. <a class="ref" href="#ref-methods">[4]</a></p>
+</section>
+<section id="control">
+  <h2>Process model and PI controller</h2>
+  <p>The heater is modelled as a first-order process with a time delay, using the nominal parameters from the air heater documentation <a class="ref" href="#ref-course">[2]</a>:</p>
+  <div class="equation"><div>dT/dt = (−T + K<sub>h</sub>u(t − θ<sub>d</sub>) + T<sub>env</sub>) / θ<sub>t</sub></div></div>
+  <div class="table-wrap"><table><caption>Model and controller parameters</caption><thead><tr><th scope="col">Parameter</th><th scope="col">Value</th></tr></thead><tbody>
+  <tr><td>Heater gain K<sub>h</sub></td><td>3.5 °C/V</td></tr><tr><td>Time constant θ<sub>t</sub> / delay θ<sub>d</sub></td><td>22 s / 2 s</td></tr><tr><td>Inlet temperature T<sub>env</sub></td><td>21.5 °C</td></tr><tr><td>Sampling time T<sub>s</sub></td><td>0.1 s</td></tr><tr><td>PI tuning K<sub>p</sub> / T<sub>i</sub></td><td>0.52 V/°C / 18 s</td></tr><tr><td>Filter time constant T<sub>f</sub></td><td>2 s</td></tr><tr><td>Heater input</td><td>0–5 V</td></tr>
+  </tbody></table></div>
+  <p>The simulator uses forward Euler. The 2 s delay is a queue holding the last 20 control signals:</p>
+<pre><code># airheater/simulation/model.py (excerpt)
+u_delayed = self._u_pipeline[0]        # control signal from 2 s ago
+self._u_pipeline.append(u)
+
+T_ss = p.K_h * u_delayed + p.T_env      # where the temperature is heading
+self.T_out = self._a * self.T_out + (1.0 - self._a) * T_ss   # a = 1 - Ts/theta_t</code></pre>
+  <p>The PI controller is written in incremental form. Because the output is limited to 0–5 V before it is stored, the integral part cannot wind up while the heater is at its limit:</p>
+<pre><code># airheater/control/controller.py (simplified)
+e = setpoint - measurement
+du = self.Kp * (e - self._e_prev) + self.Kp / self.Ti * self.Ts * e
+u = self.u + du
+
+u_sat = min(max(u, self.u_min), self.u_max)   # 0-5 V
+self.u = u_sat                                 # saturated value becomes u[k-1]
+self._e_prev = e
+return u_sat</code></pre>
+  <p>The controller gets a low-pass filtered measurement, which reduces how much the measurement noise moves the heater input:</p>
+<pre><code># airheater/control/filters.py
+self.y += self.a * (y - self.y)    # a = Ts / (Tf + Ts)</code></pre>
+  <h3>Tuning</h3>
+  <p>I compared Ziegler–Nichols tuning (K<sub>p</sub> = 2.3, T<sub>i</sub> = 6.4 s) with K<sub>p</sub> = 0.52 and T<sub>i</sub> = 18 s from the documentation. ZN works without the filter, but the filter adds phase lag, and with both in the loop the phase margin drops to almost zero. The Bode plot below is for the sampled loop, including the filter.</p>
+  <figure><a href="assets/03_bode.png"><img width="1700" height="1190" class="chart-image" src="assets/03_bode.png" alt="Bode magnitude and phase for ZN without filter, ZN with filter and the selected PI with filter." loading="lazy"></a><figcaption>Loop frequency response. With the filter, the selected PI has about 16 dB gain margin and 65° phase margin.</figcaption></figure>
+</section>
+<section id="database">
+  <h2>Telemetry and database</h2>
+  <p>Each message carries a sequence number that survives restarts, so every sample has a unique key:</p>
+  <pre><code>{
+  "schema": "airheater.control.v1",
+  "device_id": "airheater-sim-1",
+  "sequence_number": 221,
+  "timestamp": "2026-11-15T12:00:00+00:00",
+  "elapsed_seconds": 60.0,
+  "temperature_c": 33.96,
+  "heater_voltage": 3.57,
+  "setpoint_c": 34.0
+}</code></pre>
+  <figure><div class="diagram"><div class="er-grid">
+    <div class="entity"><h3>simulation_measurements</h3><dl><dt><span class="key">PK</span> device_id, sequence_number</dt><dd>sample identity</dd><dt>measured_at, enqueued_at, received_at</dt><dd>timestamptz</dd><dt>elapsed_seconds, temperature_c, heater_voltage, setpoint_c</dt><dd>double precision</dd></dl></div>
+    <div class="entity"><h3>receiver_checkpoints</h3><dl><dt><span class="key">PK</span> namespace, hub, consumer_group, partition_id</dt><dd>one row per stream partition</dd><dt>event_offset, sequence_number</dt><dd>how far the receiver has read</dd></dl></div>
+  </div></div><figcaption>The two tables. They are not related: a checkpoint describes a position in the IoT Hub stream, not a measurement. <a class="ref" href="#ref-project">[1]</a></figcaption></figure>
+  <p>The receiver stores the measurement first and saves its position in the stream afterwards. If it crashes in between, it reads the same message again after restart, and the primary key makes the second insert a no-op:</p>
+<pre><code># airheater/storage/postgres_simulation.py (excerpt)
+connection.execute("""
+    INSERT INTO simulation_measurements
+    (device_id, sequence_number, measured_at, elapsed_seconds,
+     temperature_c, heater_voltage, enqueued_at, setpoint_c)
+    VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+    ON CONFLICT (device_id, sequence_number) DO NOTHING
+""", (data['device_id'], data['sequence_number'], ...))</code></pre>
+</section>
+<section id="results">
+  <h2>Results</h2>
+  <p>The figure shows a simulated setpoint step from 28 to 34 °C at t = 20 s for the three configurations.</p>
+  <figure><a href="assets/02_tuning_comparison.png"><img width="1700" height="1190" class="chart-image" src="assets/02_tuning_comparison.png" alt="Temperature, setpoint and heater input versus time for Ziegler–Nichols without filter, Ziegler–Nichols with filter and the selected PI." loading="lazy"></a><figcaption>Setpoint step response and heater input.</figcaption></figure>
+  <div class="table-wrap"><table><caption>Step response and stability margins</caption><thead><tr><th scope="col">Configuration</th><th scope="col">Overshoot</th><th scope="col">Settling time (±2 %)</th><th scope="col">Phase margin</th></tr></thead><tbody><tr><td>ZN, no filter</td><td>0 %</td><td>25 s</td><td>29°</td></tr><tr><td>ZN, with filter</td><td>6 %</td><td>Does not settle</td><td>0.4°</td></tr><tr class="selected"><td><strong>Selected PI, with filter</strong></td><td><strong>0.4 %</strong></td><td><strong>30 s</strong></td><td><strong>65°</strong></td></tr></tbody></table></div>
+  <p>The selected PI is about 5 seconds slower than ZN without a filter, but it is well damped with the filter in place. In a separate noise test the filter reduced the variation in heater input by about 83 %.</p>
+  <h3>Integration test and dashboard</h3>
+  <p>In a 60-second test on 15 November 2026, the Pi ran 600 control updates and sent 60 messages. All 60 arrived in PostgreSQL. <a class="ref" href="#ref-project">[1]</a></p>
+  <figure><a href="assets/grafana-dashboard.png"><img width="2526" height="1342" class="chart-image" src="assets/grafana-dashboard.png" alt="Grafana dashboard showing a setpoint change from 28 to 25 degrees Celsius, temperature, heater input and the confirmation 25.00 °C applied." loading="lazy"></a><figcaption>Grafana after a setpoint change from 28 to 25 °C, with the confirmation from the Pi.</figcaption></figure>
+</section>
+<section id="presentation">
+  <h2>Presentation</h2>
+  <p>Walkthrough of the architecture and a live demonstration of the system.</p>
+  <div class="video-shell"><iframe src="https://www.youtube-nocookie.com/embed/wSunfPoeoTA" title="Air heater system presentation" allow="encrypted-media; picture-in-picture" allowfullscreen loading="lazy"></iframe></div>
+  <p class="small"><a href="https://www.youtube.com/watch?v=wSunfPoeoTA">Watch on YouTube</a></p>
+</section>
+<section id="security">
+  <h2>Security</h2>
+  <p>The main threats are stolen credentials, fake measurements, unauthorized setpoint changes and loss of service.</p>
+  <ul>
+    <li><strong>Encryption:</strong> TLS on all connections: MQTT to IoT Hub, the receiver to PostgreSQL (<code>verify-full</code>) and HTTPS for setpoint commands. <a class="ref" href="#ref-tls">[6]</a></li>
+    <li><strong>SQL injection:</strong> all queries use bound parameters, as shown in the insert above. <a class="ref" href="#ref-owasp">[5]</a></li>
+    <li><strong>Least privilege:</strong> the receiver and Grafana use separate database roles, and Grafana's is read-only. The Pi has no database credentials at all.</li>
+    <li><strong>Input validation:</strong> the receiver checks every message against the device identity from IoT Hub, and setpoints are checked before they are sent to the Pi:</li>
+  </ul>
+<pre><code># airheater/control/setpoint.py
+def validate_setpoint(payload):
+    if not isinstance(payload, dict) or set(payload) != {'setpoint_c'}:
+        raise ValueError('Expected only setpoint_c')
+    value = payload['setpoint_c']
+    if (type(value) not in (int, float) or not MIN_SETPOINT &lt;= value &lt;= MAX_SETPOINT
+            or not math.isfinite(value)):
+        raise ValueError('Setpoint must be a finite number from 25 to 36 C')
+    return round(float(value), 2)</code></pre>
+  <div class="note warning"><p><strong>Open issue:</strong> the command API does not authenticate the operator. Anyone who can reach it can change the setpoint within 25–36 °C. Adding authentication and restricting network access to the API is the most important next step.</p></div>
+</section>
+<section id="conclusion">
+  <h2>Conclusion</h2>
+  <p>The system controls the simulated heater locally on the Pi, stores the measurements in PostgreSQL and lets an operator change the setpoint from Grafana. With the measurement filter in the loop, K<sub>p</sub> = 0.52 and T<sub>i</sub> = 18 s give a well-damped response, where ZN tuning does not.</p>
+  <p>Remaining work:</p>
+  <ul><li>Authentication on the command API.</li><li>Testing against the physical heater, since the model parameters are nominal values.</li><li>Longer test runs, including network outages. Unsent messages are kept in RAM and are lost if the publisher crashes.</li></ul>
+  <h3>Use of AI</h3>
+  <p>AI tools were used throughout this project, and has been used for writing the project code and this report. The results come from the simulation data and the recorded integration test.</p>
+</section>
+<section id="references">
+  <h2>References</h2>
+  <ol class="source-list">
+    <li id="ref-project"><a href="https://github.com/bjulf/air-heater2">Air heater project source code</a>, including the database schema (<a href="assets/schema.sql.txt">schema.sql</a>, <a href="assets/control-migration.sql.txt">setpoint migration</a>).</li>
+    <li id="ref-course">H.-P. Halvorsen, <cite>Control System with Python – Air Heater System</cite>.</li>
+    <li>H.-P. Halvorsen, <cite>Introduction to Cyber Security</cite>.</li>
+    <li id="ref-methods">Microsoft Learn, <a href="https://learn.microsoft.com/en-us/azure/iot-hub/iot-hub-devguide-direct-methods">Understand and invoke direct methods from IoT Hub</a>.</li>
+    <li id="ref-owasp">OWASP, <a href="https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html">SQL Injection Prevention Cheat Sheet</a>.</li>
+    <li id="ref-tls">PostgreSQL documentation, <a href="https://www.postgresql.org/docs/current/libpq-ssl.html">SSL Support</a>.</li>
+  </ol>
+</section>
+</main></div>
+<footer class="footer"><div class="wrap"><span>Air heater control and monitoring</span><a href="#">Back to top</a></div></footer>
+</body></html>

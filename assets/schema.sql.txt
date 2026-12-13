@@ -1,0 +1,36 @@
+\getenv ingest_password AIRHEATER_INGEST_PASSWORD
+\getenv grafana_password AIRHEATER_GRAFANA_PASSWORD
+CREATE ROLE airheater_ingest LOGIN PASSWORD :'ingest_password';
+CREATE ROLE airheater_grafana LOGIN PASSWORD :'grafana_password';
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON DATABASE airheater FROM PUBLIC;
+GRANT CONNECT ON DATABASE airheater TO airheater_ingest, airheater_grafana;
+GRANT USAGE ON SCHEMA public TO airheater_ingest, airheater_grafana;
+
+CREATE TABLE simulation_measurements (
+    device_id varchar(64) NOT NULL CHECK (device_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'),
+    sequence_number bigint NOT NULL CHECK (sequence_number > 0),
+    measured_at timestamptz NOT NULL,
+    elapsed_seconds double precision NOT NULL CHECK (elapsed_seconds BETWEEN 0 AND 315360000),
+    temperature_c double precision NOT NULL CHECK (temperature_c BETWEEN -50 AND 150),
+    heater_voltage double precision NOT NULL CHECK (heater_voltage BETWEEN 0 AND 5),
+    enqueued_at timestamptz NOT NULL,
+    received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (device_id, sequence_number)
+);
+CREATE INDEX simulation_device_time ON simulation_measurements (device_id, measured_at DESC);
+CREATE TABLE receiver_checkpoints (
+    namespace text NOT NULL,
+    hub text NOT NULL,
+    consumer_group text NOT NULL,
+    partition_id text NOT NULL,
+    event_offset text NOT NULL,
+    sequence_number bigint NOT NULL,
+    PRIMARY KEY (namespace, hub, consumer_group, partition_id)
+);
+GRANT INSERT, SELECT ON simulation_measurements TO airheater_ingest;
+GRANT INSERT, SELECT, UPDATE ON receiver_checkpoints TO airheater_ingest;
+GRANT SELECT ON simulation_measurements TO airheater_grafana;
+ALTER ROLE airheater_grafana SET default_transaction_read_only = on;
+ALTER ROLE airheater_grafana SET statement_timeout = '15s';
+ALTER DATABASE airheater SET timezone = 'UTC';
